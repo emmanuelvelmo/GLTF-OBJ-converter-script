@@ -1,296 +1,714 @@
-import base64  # Codificación en base64 para incrustar búferes binarios en glTF
-import json  # Generación de estructura JSON del archivo glTF
-import pathlib  # Manejo moderno de rutas de archivos y directorios
-import cv2  # OpenCV: detección de contornos, jerarquía y simplificación poligonal
-import numpy  # Operaciones matriciales con imágenes y geometría
-import PIL.Image  # Lectura de archivos PNG con canal alfa
+import base64 # Codificación y decodificación de búferes binarios en base64
+import json # Lectura y generación de estructura JSON de archivos GLTF
+import math # Validación de valores finitos (NaN / inf)
+import pathlib # Manejo moderno de rutas de archivos y directorios
+import shutil # Copia de archivos de texturas manteniendo estructura
+import urllib.parse # Decodificación de rutas URI codificadas en URL
+import numpy # Operaciones matriciales con vértices, normales e índices
 
 # VARIABLES GLOBALES
-ruta_script = pathlib.Path(__file__).parent  # Directorio donde se ubica el script
-carpeta_salida = ruta_script / "GLTF"  # Carpeta de destino para los archivos glTF
+ruta_script = pathlib.Path(__file__).parent # Directorio donde se ubica el script
+carpeta_salida_obj = ruta_script / "OBJ" # Carpeta de destino para archivos OBJ
+carpeta_salida_gltf = ruta_script / "GLTF" # Carpeta de destino para archivos GLTF
 
 # FUNCIONES
-# Genera y guarda un archivo glTF 2.0 autocontenido con material PBR mate sin texturas ni especular
-def exportar_gltf(ruta_destino, vertices_lista, indices_lista, color_rgba):
-    arreglo_vertices = numpy.array(vertices_lista, dtype=numpy.float32)
-    arreglo_indices = numpy.array(indices_lista, dtype=numpy.uint32)
+# Calcula normales suaves promediadas por vértice para mallas triangulares
+def calcular_normales_suaves(vertices_arr, indices_arr):
+    normales_arr = numpy.zeros_like(vertices_arr, dtype = numpy.float32) # Arreglo acumulador de normales
 
-    min_coords = arreglo_vertices.min(axis=0).tolist()
-    max_coords = arreglo_vertices.max(axis=0).tolist()
+    # Obtener coordenadas de los tres vértices de cada triángulo
+    tri_v0 = vertices_arr[indices_arr[:, 0]]
+    tri_v1 = vertices_arr[indices_arr[:, 1]]
+    tri_v2 = vertices_arr[indices_arr[:, 2]]
 
-    bytes_vertices = arreglo_vertices.tobytes()
-    bytes_indices = arreglo_indices.tobytes()
+    # Calcular producto cruz de aristas para obtener normal de cada cara
+    normales_caras = numpy.cross(tri_v1 - tri_v0, tri_v2 - tri_v0)
 
-    relleno_vertices = (4 - (len(bytes_vertices) % 4)) % 4
-    bytes_vertices_alineados = bytes_vertices + (b"\x00" * relleno_vertices)
+    # Acumular normales de caras en sus vértices correspondientes
+    numpy.add.at(normales_arr, indices_arr[:, 0], normales_caras)
+    numpy.add.at(normales_arr, indices_arr[:, 1], normales_caras)
+    numpy.add.at(normales_arr, indices_arr[:, 2], normales_caras)
 
-    relleno_indices = (4 - (len(bytes_indices) % 4)) % 4
-    bytes_indices_alineados = bytes_indices + (b"\x00" * relleno_indices)
+    # Normalizar vectores resultantes evitando división por cero
+    magnitudes_arr = numpy.linalg.norm(normales_arr, axis = 1, keepdims = True)
+    magnitudes_arr[magnitudes_arr == 0] = 1.0
 
-    buffer_binario = bytes_vertices_alineados + bytes_indices_alineados
-    uri_base64 = "data:application/octet-stream;base64," + base64.b64encode(buffer_binario).decode("ascii")
+    return normales_arr / magnitudes_arr
 
-    modo_alfa = "BLEND" if color_rgba[3] < 1.0 else "OPAQUE"
+# Extrae vértices, normales, coordenadas UV, materiales, texturas e índices desde un archivo GLTF 2.0
+def leer_datos_gltf(ruta_gltf):
+    # Abrir y cargar estructura JSON del archivo GLTF
+    with ruta_gltf.open("r", encoding = "utf-8") as archivo_abierto:
+        datos_gltf = json.load(archivo_abierto)
 
-    datos_gltf = {
-        "asset": {"version": "2.0"},
-        "extensionsUsed": ["KHR_materials_specular"],
-        "scene": 0,
-        "scenes": [{"nodes": [0]}],
-        "nodes": [{"mesh": 0}],
-        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
-        "materials": [{
-            "pbrMetallicRoughness": {
-                "baseColorFactor": color_rgba,
-                "metallicFactor": 0.0,
-                "roughnessFactor": 1.0
-            },
-            "extensions": {"KHR_materials_specular": {"specularFactor": 0.0}},
-            "alphaMode": modo_alfa,
-            "doubleSided": True
-        }],
-        "buffers": [{"uri": uri_base64, "byteLength": len(buffer_binario)}],
-        "bufferViews": [
-            {"buffer": 0, "byteOffset": 0, "byteLength": len(bytes_vertices), "target": 34962},
-            {"buffer": 0, "byteOffset": len(bytes_vertices_alineados), "byteLength": len(bytes_indices), "target": 34963}
-        ],
-        "accessors": [
-            {
-                "bufferView": 0,
-                "byteOffset": 0,
-                "componentType": 5126,
-                "count": len(arreglo_vertices),
-                "type": "VEC3",
-                "min": min_coords,
-                "max": max_coords
-            },
-            {
-                "bufferView": 1,
-                "byteOffset": 0,
-                "componentType": 5125,
-                "count": len(arreglo_indices),
-                "type": "SCALAR"
-            }
-        ]
-    }
+    # Leer búfer binario desde base64 o desde archivo externo .bin
+    uri_buffer = datos_gltf["buffers"][0]["uri"]
 
-    with ruta_destino.open("w", encoding="utf-8") as archivo_abierto:
-        json.dump(datos_gltf, archivo_abierto, separators=(",", ":"))
-
-# Calcula el área con signo de un polígono 2D para determinar su orientación
-def area_poligono(puntos_array):
-    coord_x = puntos_array[:, 0]
-    coord_y = puntos_array[:, 1]
-    return 0.5 * numpy.sum(coord_x * numpy.roll(coord_y, -1) - numpy.roll(coord_x, -1) * coord_y)
-
-# Verifica si un punto está contenido dentro de un triángulo mediante coordenadas baricéntricas
-def punto_en_triangulo(punto_p, vertice_a, vertice_b, vertice_c):
-    vec_0_x, vec_0_y = vertice_c[0] - vertice_a[0], vertice_c[1] - vertice_a[1]
-    vec_1_x, vec_1_y = vertice_b[0] - vertice_a[0], vertice_b[1] - vertice_a[1]
-    vec_2_x, vec_2_y = punto_p[0] - vertice_a[0], punto_p[1] - vertice_a[1]
-
-    prod_00 = vec_0_x * vec_0_x + vec_0_y * vec_0_y
-    prod_01 = vec_0_x * vec_1_x + vec_0_y * vec_1_y
-    prod_02 = vec_0_x * vec_2_x + vec_0_y * vec_2_y
-    prod_11 = vec_1_x * vec_1_x + vec_1_y * vec_1_y
-    prod_12 = vec_1_x * vec_2_x + vec_1_y * vec_2_y
-
-    denominador = prod_00 * prod_11 - prod_01 * prod_01
-    if abs(denominador) < 1e-12:
-        return False
-
-    inv_denom = 1.0 / denominador
-    coord_u = (prod_11 * prod_02 - prod_01 * prod_12) * inv_denom
-    coord_v = (prod_00 * prod_12 - prod_01 * prod_02) * inv_denom
-
-    return (coord_u >= -1e-9) and (coord_v >= -1e-9) and (coord_u + coord_v <= 1.0 + 1e-9)
-
-# Triangula un polígono simple sin agujeros mediante recorte de orejas (Ear Clipping)
-def triangular_poligono(puntos_array):
-    total_puntos = len(puntos_array)
-    
-    if total_puntos < 3:
-        return []
-    
-    if total_puntos == 3:
-        return [(0, 1, 2)]
-
-    if area_poligono(puntos_array) < 0:
-        puntos_trabajo = puntos_array[::-1]
-        esta_invertido = True
+    if uri_buffer.startswith("data:"):
+        datos_base64 = uri_buffer.split(",", 1)[1]
+        buffer_binario = base64.b64decode(datos_base64)
     else:
-        puntos_trabajo = puntos_array
-        esta_invertido = False
+        ruta_bin = ruta_gltf.parent / urllib.parse.unquote(uri_buffer)
 
-    indices_activos = list(range(total_puntos))
-    triangulos_lista = []
-    intentos_fallidos = 0
+        with ruta_bin.open("rb") as archivo_bin:
+            buffer_binario = archivo_bin.read()
 
-    while len(indices_activos) > 3 and intentos_fallidos < len(indices_activos) * 2:
-        cantidad_actual = len(indices_activos)
-        oreja_encontrada = False
+    accessors_lista = datos_gltf["accessors"] # Lista de descriptores de datos
+    buffer_views_lista = datos_gltf["bufferViews"] # Lista de vistas de búfer
+    meshes_lista = datos_gltf["meshes"] # Lista de mallas 3D
+    nodes_lista = datos_gltf.get("nodes", []) # Lista de nodos de escena
+    materials_lista = datos_gltf.get("materials", []) # Lista de materiales
+    textures_lista = datos_gltf.get("textures", []) # Lista de texturas
+    images_lista = datos_gltf.get("images", []) # Lista de imágenes de textura
 
-        for iter_val in range(cantidad_actual):
-            idx_prev = indices_activos[(iter_val - 1) % cantidad_actual]
-            idx_curr = indices_activos[iter_val]
-            idx_next = indices_activos[(iter_val + 1) % cantidad_actual]
+    nombres_mallas = {} # Diccionario para mapear nombres de nodos a mallas
 
-            vert_a = puntos_trabajo[idx_prev]
-            vert_b = puntos_trabajo[idx_curr]
-            vert_c = puntos_trabajo[idx_next]
+    # Mapear nombres de nodos hacia sus mallas correspondientes
+    for nodo_iter in nodes_lista:
+        if "mesh" in nodo_iter and "name" in nodo_iter:
+            nombres_mallas[nodo_iter["mesh"]] = nodo_iter["name"]
 
-            prod_cruz = (vert_b[0] - vert_a[0]) * (vert_c[1] - vert_a[1]) - (vert_b[1] - vert_a[1]) * (vert_c[0] - vert_a[0])
-            if prod_cruz <= 1e-9:
+    piezas_extraidas = [] # Lista final de piezas geométricas y sus texturas
+
+    # Recorrer cada malla y sus primitivas
+    for idx_mesh, malla_iter in enumerate(meshes_lista):
+        nombre_pieza = nombres_mallas.get(idx_mesh, malla_iter.get("name", f"{ruta_gltf.stem}_{idx_mesh + 1}"))
+
+        for idx_prim, primitiva_iter in enumerate(malla_iter["primitives"]):
+            acc_pos = accessors_lista[primitiva_iter["attributes"]["POSITION"]] # Descriptor de posiciones
+            acc_ind = accessors_lista[primitiva_iter["indices"]] # Descriptor de índices
+
+            view_pos = buffer_views_lista[acc_pos["bufferView"]] # Vista de búfer de posiciones
+            view_ind = buffer_views_lista[acc_ind["bufferView"]] # Vista de búfer de índices
+
+            # Calcular desplazamientos exactos en bytes
+            offset_pos = view_pos.get("byteOffset", 0) + acc_pos.get("byteOffset", 0)
+            offset_ind = view_ind.get("byteOffset", 0) + acc_ind.get("byteOffset", 0)
+
+            # Extraer arreglo numérico de vértices
+            vertices_arr = numpy.frombuffer(buffer_binario, dtype = numpy.float32, count = acc_pos["count"] * 3, offset = offset_pos).reshape((acc_pos["count"], 3))
+
+            # Determinar tipo de dato para los índices y extraer arreglo
+            tipo_indice = numpy.uint32 if acc_ind["componentType"] == 5125 else numpy.uint16
+            indices_arr = numpy.frombuffer(buffer_binario, dtype = tipo_indice, count = acc_ind["count"], offset = offset_ind).reshape((-1, 3))
+
+            # Extraer normales si existen o calcular normales suaves
+            if "NORMAL" in primitiva_iter["attributes"]:
+                acc_norm = accessors_lista[primitiva_iter["attributes"]["NORMAL"]]
+                view_norm = buffer_views_lista[acc_norm["bufferView"]]
+                offset_norm = view_norm.get("byteOffset", 0) + acc_norm.get("byteOffset", 0)
+                normales_arr = numpy.frombuffer(buffer_binario, dtype = numpy.float32, count = acc_norm["count"] * 3, offset = offset_norm).reshape((acc_norm["count"], 3))
+            else:
+                normales_arr = calcular_normales_suaves(vertices_arr, indices_arr)
+
+            # Extraer coordenadas UV si existen en la primitiva
+            uvs_arr = None
+
+            if "TEXCOORD_0" in primitiva_iter["attributes"]:
+                acc_uv = accessors_lista[primitiva_iter["attributes"]["TEXCOORD_0"]]
+                view_uv = buffer_views_lista[acc_uv["bufferView"]]
+                offset_uv = view_uv.get("byteOffset", 0) + acc_uv.get("byteOffset", 0)
+                uvs_arr = numpy.frombuffer(buffer_binario, dtype = numpy.float32, count = acc_uv["count"] * 2, offset = offset_uv).reshape((acc_uv["count"], 2))
+
+                # Invertir eje V para compatibilidad con el estándar OBJ
+                uvs_arr = numpy.column_stack((uvs_arr[:, 0], 1.0 - uvs_arr[:, 1]))
+
+            # Obtener propiedades del material y textura asociada
+            props_material = {"uri_dif": None, "uri_emissive": None, "color_dif": [1.0, 1.0, 1.0], "color_emissive": [0.0, 0.0, 0.0], "metallic": 0.0, "roughness": 1.0, "alpha_mode": "OPAQUE", "double_sided": True}
+
+            if "material" in primitiva_iter:
+                mat_dict = materials_lista[primitiva_iter["material"]]
+                pbr_dict = mat_dict.get("pbrMetallicRoughness", {})
+                base_factor = pbr_dict.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])
+                props_material["color_dif"] = base_factor[:3]
+                props_material["metallic"] = pbr_dict.get("metallicFactor", 0.0)
+                props_material["roughness"] = pbr_dict.get("roughnessFactor", 1.0)
+                props_material["alpha_mode"] = mat_dict.get("alphaMode", "OPAQUE")
+                props_material["double_sided"] = mat_dict.get("doubleSided", True)
+                props_material["color_emissive"] = mat_dict.get("emissiveFactor", [0.0, 0.0, 0.0])
+
+                if "baseColorTexture" in pbr_dict:
+                    idx_tex = pbr_dict["baseColorTexture"]["index"]
+                    idx_img = textures_lista[idx_tex]["source"]
+                    uri_dif = images_lista[idx_img].get("uri")
+
+                    if uri_dif and not uri_dif.startswith("data:"):
+                        props_material["uri_dif"] = urllib.parse.unquote(uri_dif)
+
+                if "emissiveTexture" in mat_dict:
+                    idx_tex_em = mat_dict["emissiveTexture"]["index"]
+                    idx_img_em = textures_lista[idx_tex_em]["source"]
+                    uri_em = images_lista[idx_img_em].get("uri")
+
+                    if uri_em and not uri_em.startswith("data:"):
+                        props_material["uri_emissive"] = urllib.parse.unquote(uri_em)
+
+            # Asignar nombre final de la primitiva y guardar en lista
+            nombre_final = nombre_pieza if idx_prim == 0 else f"{nombre_pieza}_{idx_prim + 1}"
+            piezas_extraidas.append((nombre_final, vertices_arr, normales_arr, uvs_arr, indices_arr, props_material))
+
+    return piezas_extraidas
+
+# Lee vértices, normales, coordenadas UV, caras, objetos y propiedades MTL desde un archivo OBJ
+def leer_datos_obj(ruta_obj):
+    vertices_globales = [] # Lista de coordenadas de vértices
+    normales_globales = [] # Lista de vectores normales
+    uvs_globales = [] # Lista de coordenadas UV
+    objetos_dict = {} # Diccionario de caras agrupadas por objeto
+    materiales_obj = {} # Diccionario que asocia cada objeto con su material
+    materiales_mtl = {} # Diccionario con todas las propiedades de cada material MTL
+    objeto_actual = ruta_obj.stem # Nombre por defecto del objeto inicial
+    material_actual = None # Material activo durante la lectura
+
+    # Abrir y leer archivo OBJ línea por línea
+    with ruta_obj.open("r", encoding = "utf-8") as archivo_abierto:
+        for linea_iter in archivo_abierto:
+            linea_limpia = linea_iter.strip()
+
+            # Ignorar líneas vacías o comentarios
+            if not linea_limpia or linea_limpia.startswith("#"):
                 continue
 
-            tiene_punto_interno = False
-            
-            for iter_test in range(cantidad_actual):
-                idx_test = indices_activos[iter_test]
-                if idx_test in (idx_prev, idx_curr, idx_next):
-                    continue
-                
-                if punto_en_triangulo(puntos_trabajo[idx_test], vert_a, vert_b, vert_c):
-                    tiene_punto_interno = True
-                    
-                    break
+            partes_linea = linea_limpia.split()
+            tipo_elemento = partes_linea[0]
 
-            if not tiene_punto_interno:
-                if esta_invertido:
-                    triangulos_lista.append((total_puntos - 1 - idx_prev, total_puntos - 1 - idx_next, total_puntos - 1 - idx_curr))
+            # Leer archivo de materiales MTL vinculado con todas sus propiedades
+            if tipo_elemento == "mtllib":
+                nombre_mtl = linea_limpia[7:].strip()
+                ruta_mtl = ruta_obj.parent / nombre_mtl
+
+                if ruta_mtl.exists():
+                    mat_leido = None
+
+                    with ruta_mtl.open("r", encoding = "utf-8") as archivo_mtl:
+                        for linea_mtl in archivo_mtl:
+                            linea_mtl_limpia = linea_mtl.strip()
+
+                            if not linea_mtl_limpia or linea_mtl_limpia.startswith("#"):
+                                continue
+
+                            partes_mtl = linea_mtl_limpia.split()
+                            clave_mtl = partes_mtl[0]
+
+                            if clave_mtl == "newmtl":
+                                mat_leido = linea_mtl_limpia[7:].strip()
+                                materiales_mtl[mat_leido] = {"Kd": [1.0, 1.0, 1.0], "Ke": [0.0, 0.0, 0.0], "Ns": 0.0, "Pm": 0.0, "Pr": 1.0, "d": 1.0, "map_Kd": None, "map_Ke": None}
+
+                            elif mat_leido:
+                                if clave_mtl == "Kd" and len(partes_mtl) >= 4:
+                                    materiales_mtl[mat_leido]["Kd"] = [float(partes_mtl[1]), float(partes_mtl[2]), float(partes_mtl[3])]
+                                elif clave_mtl == "Ke" and len(partes_mtl) >= 4:
+                                    materiales_mtl[mat_leido]["Ke"] = [float(partes_mtl[1]), float(partes_mtl[2]), float(partes_mtl[3])]
+                                elif clave_mtl == "Ns" and len(partes_mtl) >= 2:
+                                    ns_val = float(partes_mtl[1])
+                                    materiales_mtl[mat_leido]["Ns"] = ns_val
+                                    materiales_mtl[mat_leido]["Pr"] = max(0.0, min(1.0, 1.0 - math.sqrt(min(ns_val, 1000.0) / 1000.0)))
+                                elif clave_mtl == "Pm" and len(partes_mtl) >= 2:
+                                    materiales_mtl[mat_leido]["Pm"] = float(partes_mtl[1])
+                                elif clave_mtl == "Pr" and len(partes_mtl) >= 2:
+                                    materiales_mtl[mat_leido]["Pr"] = float(partes_mtl[1])
+                                elif clave_mtl == "d" and len(partes_mtl) >= 2:
+                                    materiales_mtl[mat_leido]["d"] = float(partes_mtl[1])
+                                elif clave_mtl == "Tr" and len(partes_mtl) >= 2:
+                                    materiales_mtl[mat_leido]["d"] = 1.0 - float(partes_mtl[1])
+                                elif clave_mtl == "map_Kd":
+                                    materiales_mtl[mat_leido]["map_Kd"] = linea_mtl_limpia[7:].strip()
+                                elif clave_mtl == "map_Ke":
+                                    materiales_mtl[mat_leido]["map_Ke"] = linea_mtl_limpia[7:].strip()
+
+            # Procesar definición de vértice
+            elif tipo_elemento == "v":
+                vertices_globales.append([float(partes_linea[1]), float(partes_linea[2]), float(partes_linea[3])])
+
+            # Procesar vector normal de vértice
+            elif tipo_elemento == "vn":
+                normales_globales.append([float(partes_linea[1]), float(partes_linea[2]), float(partes_linea[3])])
+
+            # Procesar coordenadas de textura UV invirtiendo eje V para GLTF
+            elif tipo_elemento == "vt":
+                uvs_globales.append([float(partes_linea[1]), 1.0 - float(partes_linea[2])])
+
+            # Procesar definición de objeto o grupo
+            elif tipo_elemento in ("o", "g"):
+                nombre_leido = linea_limpia[2:].strip()
+
+                if nombre_leido:
+                    objeto_actual = nombre_leido
+
+                    if material_actual:
+                        materiales_obj[objeto_actual] = material_actual
+
+            # Asignar material activo al objeto actual
+            elif tipo_elemento == "usemtl":
+                material_actual = linea_limpia[7:].strip()
+                materiales_obj[objeto_actual] = material_actual
+
+            # Procesar definición de cara y triangular polígonos
+            elif tipo_elemento == "f":
+                indices_v_cara = []
+                indices_uv_cara = []
+                indices_vn_cara = []
+                total_v = len(vertices_globales)
+                total_uv = len(uvs_globales)
+                total_vn = len(normales_globales)
+
+                for token_iter in partes_linea[1:]:
+                    sub_partes = token_iter.split("/")
+                    idx_v = int(sub_partes[0])
+                    indices_v_cara.append(idx_v - 1 if idx_v > 0 else total_v + idx_v)
+
+                    if len(sub_partes) > 1 and sub_partes[1]:
+                        idx_uv = int(sub_partes[1])
+                        indices_uv_cara.append(idx_uv - 1 if idx_uv > 0 else total_uv + idx_uv)
+                    else:
+                        indices_uv_cara.append(None)
+
+                    if len(sub_partes) > 2 and sub_partes[2]:
+                        idx_vn = int(sub_partes[2])
+                        indices_vn_cara.append(idx_vn - 1 if idx_vn > 0 else total_vn + idx_vn)
+                    else:
+                        indices_vn_cara.append(None)
+
+                if len(indices_v_cara) >= 3:
+                    objetos_dict.setdefault(objeto_actual, [])
+
+                    if material_actual and objeto_actual not in materiales_obj:
+                        materiales_obj[objeto_actual] = material_actual
+
+                    for iter_val in range(1, len(indices_v_cara) - 1):
+                        v0, v1, v2 = indices_v_cara[0], indices_v_cara[iter_val], indices_v_cara[iter_val + 1]
+                        uv0, uv1, uv2 = indices_uv_cara[0], indices_uv_cara[iter_val], indices_uv_cara[iter_val + 1]
+                        vn0, vn1, vn2 = indices_vn_cara[0], indices_vn_cara[iter_val], indices_vn_cara[iter_val + 1]
+                        objetos_dict[objeto_actual].append(((v0, uv0, vn0), (v1, uv1, vn1), (v2, uv2, vn2)))
+
+    return vertices_globales, normales_globales, uvs_globales, objetos_dict, materiales_obj, materiales_mtl
+
+# Exporta la geometría suavizada y sus texturas a un archivo Wavefront OBJ con su MTL
+def convertir_gltf_a_obj(ruta_gltf, carpeta_base_destino):
+    try:
+        # Obtener piezas geométricas del archivo GLTF
+        piezas_lista = leer_datos_gltf(ruta_gltf)
+
+        if not piezas_lista:
+            return False
+
+        # Definir carpeta específica con el nombre del modelo
+        carpeta_modelo = carpeta_base_destino / ruta_gltf.stem
+        carpeta_modelo.mkdir(parents = True, exist_ok = True)
+
+        lineas_obj = [] # Lista de líneas de texto para el archivo OBJ
+        lineas_mtl = [] # Lista de líneas de texto para el archivo MTL
+        materiales_creados = {} # Registro de materiales para evitar duplicados
+        desplazamiento_vertices = 1 # El formato OBJ utiliza índices base 1
+        desplazamiento_normales = 1 # Desplazamiento base 1 para vectores normales
+        desplazamiento_uvs = 1 # Desplazamiento base 1 para coordenadas UV
+        lineas_obj.append(f"mtllib {ruta_gltf.stem}.mtl")
+
+        # Construir bloques de texto por cada pieza
+        for idx_pieza, (nombre_pieza, vertices_arr, normales_arr, uvs_arr, indices_arr, props_mat) in enumerate(piezas_lista):
+            lineas_obj.append(f"o {nombre_pieza}")
+            lineas_obj.append("s 1")
+            uri_dif = props_mat["uri_dif"]
+            uri_em = props_mat["uri_emissive"]
+            nombre_mat = f"mat_{pathlib.Path(uri_dif).stem}" if uri_dif else f"mat_{nombre_pieza}_{idx_pieza}"
+            lineas_obj.append(f"usemtl {nombre_mat}")
+
+            # Registrar propiedades del material en archivo MTL
+            if nombre_mat not in materiales_creados:
+                materiales_creados[nombre_mat] = True
+                kd_r, kd_g, kd_b = props_mat["color_dif"]
+                ke_r, ke_g, ke_b = props_mat["color_emissive"]
+                ns_val = ((1.0 - props_mat["roughness"]) ** 2) * 1000.0
+                lineas_mtl.append(f"newmtl {nombre_mat}")
+                lineas_mtl.append(f"Kd {kd_r:.6f} {kd_g:.6f} {kd_b:.6f}")
+                lineas_mtl.append(f"Ke {ke_r:.6f} {ke_g:.6f} {ke_b:.6f}")
+                lineas_mtl.append(f"Ns {ns_val:.6f}")
+                lineas_mtl.append(f"Pm {props_mat['metallic']:.6f}")
+                lineas_mtl.append(f"Pr {props_mat['roughness']:.6f}")
+                lineas_mtl.append("d 1.000000")
+
+                # Copiar textura difusa conservando ruta relativa
+                if uri_dif:
+                    ruta_relativa_tex = pathlib.Path(uri_dif)
+                    ruta_origen_tex = ruta_gltf.parent / ruta_relativa_tex
+                    ruta_destino_tex = carpeta_modelo / ruta_relativa_tex
+
+                    if ruta_origen_tex.exists():
+                        ruta_destino_tex.parent.mkdir(parents = True, exist_ok = True)
+                        shutil.copy2(ruta_origen_tex, ruta_destino_tex)
+
+                    lineas_mtl.append(f"map_Kd {ruta_relativa_tex.as_posix()}")
+
+                # Copiar textura emisiva conservando ruta relativa
+                if uri_em:
+                    ruta_relativa_em = pathlib.Path(uri_em)
+                    ruta_origen_em = ruta_gltf.parent / ruta_relativa_em
+                    ruta_destino_em = carpeta_modelo / ruta_relativa_em
+
+                    if ruta_origen_em.exists():
+                        ruta_destino_em.parent.mkdir(parents = True, exist_ok = True)
+                        shutil.copy2(ruta_origen_em, ruta_destino_em)
+
+                    lineas_mtl.append(f"map_Ke {ruta_relativa_em.as_posix()}")
+
+            # Escribir coordenadas de vértices
+            for vert_x, vert_y, vert_z in vertices_arr:
+                lineas_obj.append(f"v {vert_x:.6f} {vert_y:.6f} {vert_z:.6f}")
+
+            # Escribir vectores normales de vértices
+            for norm_x, norm_y, norm_z in normales_arr:
+                lineas_obj.append(f"vn {norm_x:.6f} {norm_y:.6f} {norm_z:.6f}")
+
+            # Escribir coordenadas de textura UV si existen
+            tiene_uv_pieza = uvs_arr is not None and len(uvs_arr) > 0
+
+            if tiene_uv_pieza:
+                for u_val, v_val in uvs_arr:
+                    lineas_obj.append(f"vt {u_val:.6f} {v_val:.6f}")
+
+            # Escribir índices de caras incluyendo normales y UVs
+            for idx_0, idx_1, idx_2 in indices_arr:
+                v0 = int(idx_0) + desplazamiento_vertices
+                v1 = int(idx_1) + desplazamiento_vertices
+                v2 = int(idx_2) + desplazamiento_vertices
+                vn0 = int(idx_0) + desplazamiento_normales
+                vn1 = int(idx_1) + desplazamiento_normales
+                vn2 = int(idx_2) + desplazamiento_normales
+
+                if tiene_uv_pieza:
+                    uv0 = int(idx_0) + desplazamiento_uvs
+                    uv1 = int(idx_1) + desplazamiento_uvs
+                    uv2 = int(idx_2) + desplazamiento_uvs
+                    lineas_obj.append(f"f {v0}/{uv0}/{vn0} {v1}/{uv1}/{vn1} {v2}/{uv2}/{vn2}")
                 else:
-                    triangulos_lista.append((idx_prev, idx_curr, idx_next))
+                    lineas_obj.append(f"f {v0}//{vn0} {v1}//{vn1} {v2}//{vn2}")
 
-                indices_activos.pop(iter_val)
-                oreja_encontrada = True
-                intentos_fallidos = 0
-                
-                break
+            desplazamiento_vertices += len(vertices_arr)
+            desplazamiento_normales += len(normales_arr)
 
-        if not oreja_encontrada:
-            intentos_fallidos += 1
+            if tiene_uv_pieza:
+                desplazamiento_uvs += len(uvs_arr)
 
-    if len(indices_activos) == 3:
-        idx_0, idx_1, idx_2 = indices_activos
-        if esta_invertido:
-            triangulos_lista.append((total_puntos - 1 - idx_0, total_puntos - 1 - idx_2, total_puntos - 1 - idx_1))
-        else:
-            triangulos_lista.append((idx_0, idx_1, idx_2))
+        # Guardar archivo OBJ y archivo MTL
+        ruta_obj = carpeta_modelo / f"{ruta_gltf.stem}.obj"
 
-    return triangulos_lista
+        with ruta_obj.open("w", encoding = "utf-8") as archivo_obj:
+            archivo_obj.write("\n".join(lineas_obj) + "\n")
 
-# Abre cualquier anillo cerrado trazando un corte microscópico desde los huecos hacia afuera
-def abrir_anillos_en_mascara(mascara_binaria):
-    # Escalar máscara x2 para que el corte sea de medio píxel real y no destruya trazos finos
-    alto, ancho = mascara_binaria.shape
-    mascara_alta = cv2.resize(mascara_binaria, (ancho * 2, alto * 2), interpolation=cv2.INTER_NEAREST)
+        if lineas_mtl:
+            ruta_mtl = carpeta_modelo / f"{ruta_gltf.stem}.mtl"
 
-    contornos, jerarquia = cv2.findContours(mascara_alta, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-    if not contornos or jerarquia is None:
-        return mascara_alta, 2.0
+            with ruta_mtl.open("w", encoding = "utf-8") as archivo_mtl:
+                archivo_mtl.write("\n".join(lineas_mtl) + "\n")
 
-    jerarquia_datos = jerarquia[0]
-    for idx_cont in range(len(contornos)):
-        profundidad = 0
-        padre = jerarquia_datos[idx_cont][3]
-        while padre != -1:
-            profundidad += 1
-            padre = jerarquia_datos[padre][3]
+        return True
 
-        # Si el contorno es un agujero interior (profundidad impar), trazar corte horizontal hacia la derecha
-        if profundidad % 2 != 0:
-            puntos = contornos[idx_cont].reshape(-1, 2)
-            idx_max_x = int(numpy.argmax(puntos[:, 0]))
-            punto_inicio = tuple(puntos[idx_max_x])
-            punto_fin = (ancho * 2 - 1, punto_inicio[1])
-            cv2.line(mascara_alta, punto_inicio, punto_fin, 0, thickness=1)
-
-    return mascara_alta, 2.0
-
-# Extrae la geometría 3D y el color RGBA predominante
-def generar_modelo_png(ruta_png, carpeta_salida):
-    with PIL.Image.open(ruta_png) as imagen_abierta:
-        ancho_val, alto_val = imagen_abierta.size
-        matriz_rgba = numpy.array(imagen_abierta.convert("RGBA"))
-        canal_alfa = matriz_rgba[:, :, 3]
-        opacidad_maxima = int(numpy.max(canal_alfa))
-
-    if opacidad_maxima == 0:
+    except Exception as e:
         return False
 
-    umbral_opacidad = max(1, opacidad_maxima - 5)
-    condicion_opaca = canal_alfa >= umbral_opacidad
-    mascara_binaria = numpy.where(condicion_opaca, 255, 0).astype(numpy.uint8)
+# Genera y guarda un archivo GLTF 2.0 válido conservando las propiedades de material y texturas
+def convertir_obj_a_gltf(ruta_obj, carpeta_base_destino):
+    try:
+        # Extraer vértices, normales, UVs, objetos y propiedades de material del OBJ
+        vertices_globales, normales_globales, uvs_globales, objetos_dict, materiales_obj, materiales_mtl = leer_datos_obj(ruta_obj)
 
-    pixeles_seleccionados = matriz_rgba[condicion_opaca]
-    color_rgb_medio = numpy.mean(pixeles_seleccionados[:, :3], axis=0) / 255.0
-    alfa_medio = float(numpy.mean(pixeles_seleccionados[:, 3])) / 255.0
-    color_rgba_material = [float(color_rgb_medio[0]), float(color_rgb_medio[1]), float(color_rgb_medio[2]), alfa_medio]
+        if not vertices_globales or not objetos_dict:
+            return False
 
-    # Convertir anillos cerrados en polígonos abiertos simples sin agujeros
-    mascara_procesada, factor_escala = abrir_anillos_en_mascara(mascara_binaria)
-    tolerancia_val = max(0.5, min(ancho_val, alto_val) * 0.0004 * factor_escala)
+        # Definir carpeta específica con el nombre del modelo
+        nombre_limpio = ruta_obj.stem
+        carpeta_modelo = carpeta_base_destino / nombre_limpio
+        carpeta_modelo.mkdir(parents = True, exist_ok = True)
+        nombre_bin = f"{nombre_limpio}.bin"
+        ruta_gltf = carpeta_modelo / f"{nombre_limpio}.gltf"
+        ruta_bin = carpeta_modelo / nombre_bin
 
-    contornos_lista, _ = cv2.findContours(mascara_procesada, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    if not contornos_lista:
+        # Inicializar estructura base GLTF 2.0 siguiendo especificación estándar
+        gltf = {"asset": {"version": "2.0", "generator": "OBJ to GLTF Converter"}, "scene": 0, "scenes": [{"name": nombre_limpio, "nodes": []}], "nodes": [], "meshes": [], "materials": [], "textures": [], "images": [], "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}], "buffers": [], "bufferViews": [], "accessors": []}
+        bin_buffer = bytearray() # Búfer binario continuo para archivo .bin
+
+        # Agrega un bufferView al GLTF con alineación obligatoria de 4 bytes
+        def agregar_buffer_view(datos_bytes, target = None):
+            while len(bin_buffer) % 4 != 0:
+                bin_buffer.append(0x00)
+
+            byte_offset = len(bin_buffer)
+            bin_buffer.extend(datos_bytes)
+            bv = {"buffer": 0, "byteOffset": byte_offset, "byteLength": len(datos_bytes)}
+
+            if target is not None:
+                bv["target"] = target
+
+            gltf["bufferViews"].append(bv)
+            return len(gltf["bufferViews"]) - 1
+
+        # Agrega un accessor al GLTF con metadatos opcionales de min y max
+        def agregar_accessor(bv_idx, component_type, count, acc_type, min_vals = None, max_vals = None):
+            acc = {"bufferView": bv_idx, "byteOffset": 0, "componentType": component_type, "count": count, "type": acc_type}
+
+            if min_vals is not None:
+                acc["min"] = min_vals
+
+            if max_vals is not None:
+                acc["max"] = max_vals
+
+            gltf["accessors"].append(acc)
+            return len(gltf["accessors"]) - 1
+
+        # Construir tablas de imágenes, texturas y materiales conservando propiedades MTL
+        mapa_mat_gltf = {}
+
+        for nombre_mat, props_mtl in materiales_mtl.items():
+            kd_r, kd_g, kd_b = props_mtl["Kd"]
+
+            # Evitar oscurecimiento cuando el MTL tiene Kd negro (0, 0, 0) junto a textura difusa
+            if props_mtl["map_Kd"] and kd_r == 0.0 and kd_g == 0.0 and kd_b == 0.0:
+                kd_r, kd_g, kd_b = 1.0, 1.0, 1.0
+
+            pbr = {"baseColorFactor": [kd_r, kd_g, kd_b, props_mtl["d"]], "metallicFactor": props_mtl["Pm"], "roughnessFactor": props_mtl["Pr"]}
+
+            if props_mtl["map_Kd"]:
+                ruta_relativa_tex = pathlib.Path(props_mtl["map_Kd"])
+                ruta_origen_tex = ruta_obj.parent / ruta_relativa_tex
+                ruta_destino_tex = carpeta_modelo / ruta_relativa_tex
+
+                if ruta_origen_tex.exists():
+                    ruta_destino_tex.parent.mkdir(parents = True, exist_ok = True)
+                    shutil.copy2(ruta_origen_tex, ruta_destino_tex)
+
+                img_idx = len(gltf["images"])
+                gltf["images"].append({"name": ruta_relativa_tex.stem, "uri": ruta_relativa_tex.as_posix()})
+                tex_idx = len(gltf["textures"])
+                gltf["textures"].append({"sampler": 0, "source": img_idx})
+                pbr["baseColorTexture"] = {"index": tex_idx}
+
+            mat_gltf = {"name": nombre_mat, "pbrMetallicRoughness": pbr, "doubleSided": True}
+
+            if props_mtl["d"] < 1.0:
+                mat_gltf["alphaMode"] = "BLEND"
+
+            if props_mtl["map_Ke"]:
+                ruta_relativa_em = pathlib.Path(props_mtl["map_Ke"])
+                ruta_origen_em = ruta_obj.parent / ruta_relativa_em
+                ruta_destino_em = carpeta_modelo / ruta_relativa_em
+
+                if ruta_origen_em.exists():
+                    ruta_destino_em.parent.mkdir(parents = True, exist_ok = True)
+                    shutil.copy2(ruta_origen_em, ruta_destino_em)
+
+                img_em_idx = len(gltf["images"])
+                gltf["images"].append({"name": ruta_relativa_em.stem, "uri": ruta_relativa_em.as_posix()})
+                tex_em_idx = len(gltf["textures"])
+                gltf["textures"].append({"sampler": 0, "source": img_em_idx})
+                mat_gltf["emissiveTexture"] = {"index": tex_em_idx}
+                mat_gltf["emissiveFactor"] = [1.0, 1.0, 1.0]
+
+            elif any(c > 0.0 for c in props_mtl["Ke"]):
+                mat_gltf["emissiveFactor"] = props_mtl["Ke"]
+
+            mapa_mat_gltf[nombre_mat] = len(gltf["materials"])
+            gltf["materials"].append(mat_gltf)
+
+        # Obtiene el índice GLTF de un material o crea uno neutro por defecto
+        def obtener_indice_material(nombre_mat):
+            if nombre_mat and nombre_mat in mapa_mat_gltf:
+                return mapa_mat_gltf[nombre_mat]
+
+            clave_mat = nombre_mat if nombre_mat else "DefaultMaterial"
+
+            if clave_mat in mapa_mat_gltf:
+                return mapa_mat_gltf[clave_mat]
+
+            idx_fallback = len(gltf["materials"])
+            gltf["materials"].append({"name": clave_mat, "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 1.0}, "doubleSided": True})
+            mapa_mat_gltf[clave_mat] = idx_fallback
+            return idx_fallback
+
+        max_v = len(vertices_globales)
+        max_vt = len(uvs_globales)
+        max_vn = len(normales_globales)
+
+        # Construir meshes y nodos independientes por cada objeto con sus propios accessors
+        for nombre_objeto, lista_tris in objetos_dict.items():
+            if not lista_tris:
+                continue
+
+            mapa_vertices_unicos = {}
+            pos_list = []
+            norm_list = []
+            uv_list = []
+            indices_list = []
+            tiene_normales = False
+            tiene_uvs = False
+
+            # Filtrar triángulos degenerados y construir vértices únicos por objeto
+            for v1, v2, v3 in lista_tris:
+                if v1[0] == v2[0] or v2[0] == v3[0] or v1[0] == v3[0]:
+                    continue
+
+                if not (0 <= v1[0] < max_v and 0 <= v2[0] < max_v and 0 <= v3[0] < max_v):
+                    continue
+
+                tri_indices = []
+
+                for v_i, t_i, n_i in (v1, v2, v3):
+                    t_ok = t_i if (t_i is not None and 0 <= t_i < max_vt) else None
+                    n_ok = n_i if (n_i is not None and 0 <= n_i < max_vn) else None
+                    clave_vert = (v_i, t_ok, n_ok)
+                    idx_unico = mapa_vertices_unicos.get(clave_vert)
+
+                    if idx_unico is None:
+                        idx_unico = len(pos_list)
+                        mapa_vertices_unicos[clave_vert] = idx_unico
+                        vx, vy, vz = vertices_globales[v_i]
+                        pos_list.append((vx if math.isfinite(vx) else 0.0, vy if math.isfinite(vy) else 0.0, vz if math.isfinite(vz) else 0.0))
+
+                        if n_ok is not None:
+                            tiene_normales = True
+                            nx, ny, nz = normales_globales[n_ok]
+                            nx_ok = nx if math.isfinite(nx) else 0.0
+                            ny_ok = ny if math.isfinite(ny) else 1.0
+                            nz_ok = nz if math.isfinite(nz) else 0.0
+                            norm_list.append((nx_ok, ny_ok, nz_ok))
+                        else:
+                            norm_list.append((0.0, 1.0, 0.0))
+
+                        if t_ok is not None:
+                            tiene_uvs = True
+                            u_val, v_val = uvs_globales[t_ok]
+                            u_ok = u_val if math.isfinite(u_val) else 0.0
+                            v_ok = v_val if math.isfinite(v_val) else 0.0
+                            uv_list.append((u_ok, v_ok))
+                        else:
+                            uv_list.append((0.0, 0.0))
+
+                    tri_indices.append(idx_unico)
+
+                indices_list.extend(tri_indices)
+
+            if not indices_list or not pos_list:
+                continue
+
+            # Calcular normales suaves si el OBJ no contenía vectores normales
+            arr_pos = numpy.array(pos_list, dtype = numpy.float32)
+
+            if not tiene_normales:
+                arr_idx_temp = numpy.array(indices_list, dtype = numpy.uint32).reshape((-1, 3))
+                arr_norm = calcular_normales_suaves(arr_pos, arr_idx_temp)
+            else:
+                arr_norm = numpy.array(norm_list, dtype = numpy.float32)
+
+            magnitudes_norm = numpy.linalg.norm(arr_norm, axis = 1, keepdims = True)
+            magnitudes_norm[magnitudes_norm == 0] = 1.0
+            arr_norm = arr_norm / magnitudes_norm
+
+            # Registrar posiciones, normales, UVs e índices de la primitiva actual
+            min_pos = [float(x) for x in arr_pos.min(axis = 0)]
+            max_pos = [float(x) for x in arr_pos.max(axis = 0)]
+            bv_pos = agregar_buffer_view(arr_pos.tobytes(), target = 34962)
+            acc_pos = agregar_accessor(bv_pos, 5126, len(pos_list), "VEC3", min_pos, max_pos)
+            bv_norm = agregar_buffer_view(arr_norm.tobytes(), target = 34962)
+            acc_norm = agregar_accessor(bv_norm, 5126, len(pos_list), "VEC3")
+            atributos_prim = {"POSITION": acc_pos, "NORMAL": acc_norm}
+
+            if tiene_uvs:
+                arr_uv = numpy.array(uv_list, dtype = numpy.float32)
+                bv_uv = agregar_buffer_view(arr_uv.tobytes(), target = 34962)
+                acc_uv = agregar_accessor(bv_uv, 5126, len(uv_list), "VEC2")
+                atributos_prim["TEXCOORD_0"] = acc_uv
+
+            arr_idx = numpy.array(indices_list, dtype = numpy.uint32)
+            bv_idx = agregar_buffer_view(arr_idx.tobytes(), target = 34963)
+            acc_idx = agregar_accessor(bv_idx, 5125, len(indices_list), "SCALAR")
+            nombre_mat_obj = materiales_obj.get(nombre_objeto)
+            primitivas_gltf = [{"attributes": atributos_prim, "indices": acc_idx, "material": obtener_indice_material(nombre_mat_obj), "mode": 4}]
+            mesh_idx = len(gltf["meshes"])
+            gltf["meshes"].append({"name": nombre_objeto, "primitives": primitivas_gltf})
+            node_idx = len(gltf["nodes"])
+            gltf["nodes"].append({"name": nombre_objeto, "mesh": mesh_idx})
+            gltf["scenes"][0]["nodes"].append(node_idx)
+
+        if not gltf["meshes"]:
+            return False
+
+        # Limpiar secciones vacías para cumplir estrictamente el esquema GLTF 2.0
+        if not gltf["textures"]:
+            del gltf["textures"]
+            del gltf["images"]
+            del gltf["samplers"]
+
+        if not gltf["materials"]:
+            del gltf["materials"]
+
+        while len(bin_buffer) % 4 != 0:
+            bin_buffer.append(0x00)
+
+        # Guardar archivo .bin y archivo .gltf con indentación limpia
+        gltf["buffers"].append({"uri": nombre_bin, "byteLength": len(bin_buffer)})
+
+        with ruta_bin.open("wb") as archivo_bin:
+            archivo_bin.write(bin_buffer)
+
+        with ruta_gltf.open("w", encoding = "utf-8") as archivo_gltf:
+            json.dump(gltf, archivo_gltf, indent = 2)
+
+        return True
+
+    except Exception as e:
         return False
 
-    vertices_totales = []
-    indices_totales = []
+# Procesa recursivamente los archivos del directorio según la opción elegida
+def procesar_directorio(directorio_entrada, opcion_conversion):
+    contador_modelos = 0 # Contador de archivos convertidos exitosamente
+    ruta_origen = pathlib.Path(directorio_entrada) # Ruta del directorio de entrada
 
-    for contorno in contornos_lista:
-        if cv2.contourArea(contorno) < (1.5 * factor_escala * factor_escala):
-            continue
-
-        poligono = cv2.approxPolyDP(contorno, tolerancia_val, True).reshape(-1, 2).astype(numpy.float64)
-        if len(poligono) < 3:
-            continue
-
-        triangulos_lista = triangular_poligono(poligono)
-        if not triangulos_lista:
-            continue
-
-        desplazamiento_vertice = len(vertices_totales)
-
-        for coord_x, coord_y in poligono:
-            vertices_totales.append([float(coord_x / factor_escala), float(alto_val - (coord_y / factor_escala)), 0.0])
-
-        for idx_0, idx_1, idx_2 in triangulos_lista:
-            indices_totales.extend([desplazamiento_vertice + idx_0, desplazamiento_vertice + idx_2, desplazamiento_vertice + idx_1])
-
-    if not indices_totales:
-        return False
-
-    carpeta_salida.mkdir(parents=True, exist_ok=True)
-    ruta_gltf = carpeta_salida / f"{ruta_png.stem}.gltf"
-    exportar_gltf(ruta_gltf, vertices_totales, indices_totales, color_rgba_material)
-    return True
-
-# Recorre el directorio buscando archivos PNG y genera los modelos glTF correspondientes
-def procesar_directorio_imagenes(directorio_entrada, carpeta_salida):
-    contador_modelos = 0
+    # Mostrar separador visual de inicio
     print("-" * 36)
-    
-    for archivo_iter in pathlib.Path(directorio_entrada).glob("*.png"):
-        if archivo_iter.is_file():
-            if generar_modelo_png(archivo_iter, carpeta_salida):
-                print(archivo_iter.name)
-                
-                contador_modelos += 1
-    
+
+    # Ejecutar conversión recursiva de GLTF a OBJ
+    if opcion_conversion == "1":
+        for archivo_iter in ruta_origen.rglob("*.gltf"):
+            if archivo_iter.is_file():
+                if convertir_gltf_a_obj(archivo_iter, carpeta_salida_obj):
+                    print(f"{archivo_iter.stem}.obj")
+                    contador_modelos += 1
+
+    # Ejecutar conversión recursiva de OBJ a GLTF
+    elif opcion_conversion == "2":
+        for archivo_iter in ruta_origen.rglob("*.obj"):
+            if archivo_iter.is_file():
+                if convertir_obj_a_gltf(archivo_iter, carpeta_salida_gltf):
+                    print(f"{archivo_iter.stem}.gltf")
+                    contador_modelos += 1
+
+    # Mostrar mensaje si no se procesaron archivos
     if contador_modelos == 0:
-        print("No images processed")
-    
+        print("No files processed")
+
+    # Mostrar separador visual de cierre
     print("-" * 36 + "\n")
 
 # PUNTO DE PARTIDA
 while True:
+    # Solicitar modo de conversión
     while True:
-        directorio_entrada = input("Enter directory: ").strip('"')
-        
+        opcion_usuario = input("Enter option ([1] GLTF -> OBJ, [2] OBJ -> GLTF): ").strip()
+
+        # Validar opción ingresada
+        if opcion_usuario in ("1", "2"):
+            break
+
+        print("Wrong option\n")
+
+    # Solicitar directorio de entrada
+    while True:
+        directorio_entrada = input("Enter directory: ").strip('"\'')
+
+        # Validar existencia del directorio
         if not pathlib.Path(directorio_entrada).exists():
             print("Wrong directory\n")
         else:
             break
-    
-    procesar_directorio_imagenes(directorio_entrada, carpeta_salida)
+
+    # Ejecutar procesamiento de archivos
+    procesar_directorio(directorio_entrada, opcion_usuario)
