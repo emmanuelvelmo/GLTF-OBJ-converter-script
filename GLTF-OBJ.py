@@ -108,8 +108,10 @@ def punto_en_triangulo(punto_p, vertice_a, vertice_b, vertice_c):
 # Triangula un polígono simple sin agujeros mediante recorte de orejas (Ear Clipping)
 def triangular_poligono(puntos_array):
     total_puntos = len(puntos_array)
+    
     if total_puntos < 3:
         return []
+    
     if total_puntos == 3:
         return [(0, 1, 2)]
 
@@ -142,12 +144,15 @@ def triangular_poligono(puntos_array):
                 continue
 
             tiene_punto_interno = False
+            
             for iter_test in range(cantidad_actual):
                 idx_test = indices_activos[iter_test]
                 if idx_test in (idx_prev, idx_curr, idx_next):
                     continue
+                
                 if punto_en_triangulo(puntos_trabajo[idx_test], vert_a, vert_b, vert_c):
                     tiene_punto_interno = True
+                    
                     break
 
             if not tiene_punto_interno:
@@ -159,6 +164,7 @@ def triangular_poligono(puntos_array):
                 indices_activos.pop(iter_val)
                 oreja_encontrada = True
                 intentos_fallidos = 0
+                
                 break
 
         if not oreja_encontrada:
@@ -264,13 +270,17 @@ def generar_modelo_png(ruta_png, carpeta_salida):
 def procesar_directorio_imagenes(directorio_entrada, carpeta_salida):
     contador_modelos = 0
     print("-" * 36)
+    
     for archivo_iter in pathlib.Path(directorio_entrada).glob("*.png"):
         if archivo_iter.is_file():
             if generar_modelo_png(archivo_iter, carpeta_salida):
                 print(archivo_iter.name)
+                
                 contador_modelos += 1
+    
     if contador_modelos == 0:
         print("No images processed")
+    
     print("-" * 36 + "\n")
 
 # PUNTO DE PARTIDA
